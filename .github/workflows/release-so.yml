@@ -1,0 +1,202 @@
+name: 发布 Rust SDK (.so) 热更新
+
+on:
+  workflow_dispatch:
+    inputs:
+      so_version:
+        description: 'SO 版本号（正整数，需大于当前线上版本号）'
+        type: string
+        required: true
+      note:
+        description: '更新说明'
+        type: string
+        required: false
+        default: 'Rust SDK hot update'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ahutong-sdk-so-publish
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish-so:
+    name: 构建、使用 APK 同源密钥签名并上传 libahutong_rs.so
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: recursive
+
+      - name: 检查 Secrets 与输入参数
+        env:
+          SO_VERSION: ${{ inputs.so_version }}
+          DASHBOARD_CI_API_URL: ${{ secrets.DASHBOARD_CI_API_URL }}
+          DASHBOARD_CI_TOKEN: ${{ secrets.DASHBOARD_CI_TOKEN }}
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, tempfile, urllib.parse
+          ver = os.environ.get('SO_VERSION', '').strip()
+          if not ver.isdigit() or int(ver) <= 0:
+              raise SystemExit('so_version 必须为正整数')
+          required = (
+              'DASHBOARD_CI_API_URL', 'DASHBOARD_CI_TOKEN',
+              'ANDROID_KEYSTORE_B64', 'ANDROID_KEYSTORE_PASSWORD',
+              'ANDROID_KEY_ALIAS', 'ANDROID_KEY_PASSWORD', 'ANDROID_CERT_SHA256',
+          )
+          missing = [k for k in required if not os.environ.get(k, '').strip()]
+          if missing:
+              raise SystemExit('缺少 Actions Secrets: ' + ', '.join(missing))
+          u = urllib.parse.urlparse(os.environ['DASHBOARD_CI_API_URL'].strip())
+          if u.scheme != 'https' or not u.netloc:
+              raise SystemExit('DASHBOARD_CI_API_URL 必须为有效的 https:// 地址')
+          d = pathlib.Path(tempfile.mkdtemp(prefix='ahutong-so-sign-', dir=os.environ['RUNNER_TEMP']))
+          d.chmod(0o700)
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'SO_SIGN_DIR={d}\n')
+          PY
+
+      - name: 安装 Rust Android 目标与 cargo-ndk
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked --version 4.1.2
+
+      - name: 安装 Android NDK 28.2.13676358
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: 编译 arm64-v8a libahutong_rs.so
+        run: |
+          mkdir -p out/jniLibs
+          cargo ndk -t arm64-v8a --platform 26 -o out/jniLibs build --release
+          ls -lh out/jniLibs/arm64-v8a/libahutong_rs.so
+
+      - name: 使用与 APK 相同的 Keystore 私钥对 SO 签名并校验指纹
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ secrets.ANDROID_CERT_SHA256 }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, subprocess
+
+          sign_dir = pathlib.Path(os.environ['SO_SIGN_DIR'])
+          ks_path = sign_dir / 'release.keystore'
+          ks_path.write_bytes(base64.b64decode(''.join(os.environ['ANDROID_KEYSTORE_B64'].split()), validate=True))
+          ks_path.chmod(0o600)
+
+          so_path = pathlib.Path('out/jniLibs/arm64-v8a/libahutong_rs.so')
+          so_sha256 = hashlib.sha256(so_path.read_bytes()).hexdigest()
+
+          # Write a tiny Java signer so JKS/PKCS12 keystores work seamlessly regardless of key algorithm (RSA/EC)
+          signer_src = sign_dir / 'SignSo.java'
+          signer_src.write_text('''
+          import java.io.*;
+          import java.nio.file.*;
+          import java.security.*;
+          import java.security.cert.X509Certificate;
+          import java.util.Base64;
+
+          public class SignSo {
+              public static void main(String[] args) throws Exception {
+                  String ksFile = args[0];
+                  String alias = args[1];
+                  String soFile = args[2];
+                  String ksPass = System.getenv("ANDROID_KEYSTORE_PASSWORD");
+                  String keyPass = System.getenv("ANDROID_KEY_PASSWORD");
+                  String expectedCert = System.getenv("ANDROID_CERT_SHA256").replace(":", "").trim().toLowerCase();
+
+                  KeyStore ks = KeyStore.getInstance(KeyStore.getDefaultType());
+                  try (FileInputStream fis = new FileInputStream(ksFile)) {
+                      ks.load(fis, ksPass.toCharArray());
+                  } catch (Exception e) {
+                      ks = KeyStore.getInstance("PKCS12");
+                      try (FileInputStream fis = new FileInputStream(ksFile)) {
+                          ks.load(fis, ksPass.toCharArray());
+                      }
+                  }
+                  PrivateKey key = (PrivateKey) ks.getKey(alias, keyPass.toCharArray());
+                  X509Certificate cert = (X509Certificate) ks.getCertificate(alias);
+                  MessageDigest md = MessageDigest.getInstance("SHA-256");
+                  byte[] certDigest = md.digest(cert.getEncoded());
+                  StringBuilder sb = new StringBuilder();
+                  for (byte b : certDigest) sb.append(String.format("%02x", b));
+                  String actualCert = sb.toString();
+                  if (!expectedCert.isEmpty() && !actualCert.equals(expectedCert)) {
+                      throw new IllegalStateException("Certificate SHA-256 mismatch: " + actualCert);
+                  }
+                  String keyAlg = key.getAlgorithm().toUpperCase();
+                  String sigAlg = keyAlg.contains("EC") ? "SHA256withECDSA" : "SHA256withRSA";
+                  Signature sig = Signature.getInstance(sigAlg);
+                  sig.initSign(key);
+                  sig.update(Files.readAllBytes(Paths.get(soFile)));
+                  String sigB64 = Base64.getEncoder().encodeToString(sig.sign());
+                  System.out.println(sigAlg + "|" + actualCert + "|" + sigB64);
+              }
+          }
+          ''', encoding='utf-8')
+
+          subprocess.run(['javac', str(signer_src)], check=True)
+          out = subprocess.check_output(
+              ['java', '-cp', str(sign_dir), 'SignSo', str(ks_path), os.environ['ANDROID_KEY_ALIAS'], str(so_path)],
+              text=True,
+          ).strip()
+          sig_alg, cert_sha256, sig_b64 = out.split('|', 2)
+          pathlib.Path('out/so_meta.json').write_text(
+              json.dumps({
+                  'sha256': so_sha256,
+                  'keystoreAlg': sig_alg,
+                  'keystoreSignature': sig_b64,
+                  'certSha256': cert_sha256,
+              }, indent=2) + '\n',
+              encoding='utf-8',
+          )
+          PY
+
+      - name: 通过管理面板 CI API 上传并发布 SO
+        env:
+          SO_VERSION: ${{ inputs.so_version }}
+          SO_NOTE: ${{ inputs.note }}
+          DASHBOARD_CI_API_URL: ${{ secrets.DASHBOARD_CI_API_URL }}
+          DASHBOARD_CI_TOKEN: ${{ secrets.DASHBOARD_CI_TOKEN }}
+        run: |
+          BASE_URL="${DASHBOARD_CI_API_URL%/}"
+          eval "$(python3 - <<'PY'
+          import json, pathlib, shlex
+          meta = json.loads(pathlib.Path('out/so_meta.json').read_text(encoding='utf-8'))
+          print(f"SO_SHA256={shlex.quote(meta['sha256'])}")
+          print(f"KS_ALG={shlex.quote(meta['keystoreAlg'])}")
+          print(f"KS_SIG={shlex.quote(meta['keystoreSignature'])}")
+          print(f"CERT_SHA={shlex.quote(meta['certSha256'])}")
+          PY
+          )"
+          curl -fsS --fail-with-body --max-time 120 \
+            -X POST "${BASE_URL}/releases/so/publish" \
+            -H "Authorization: Bearer ${DASHBOARD_CI_TOKEN}" \
+            -F "version=${SO_VERSION}" \
+            -F "note=${SO_NOTE}" \
+            -F "sha256=${SO_SHA256}" \
+            -F "keystoreAlg=${KS_ALG}" \
+            -F "keystoreSignature=${KS_SIG}" \
+            -F "certSha256=${CERT_SHA}" \
+            -F "file=@out/jniLibs/arm64-v8a/libahutong_rs.so" \
+            -o out/publish-result.json
+          cat out/publish-result.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 清理临时签名目录
+        if: always()
+        run: |
+          if [[ -n "${SO_SIGN_DIR:-}" && "$SO_SIGN_DIR" == "$RUNNER_TEMP"/ahutong-so-sign-* ]]; then
+            rm -rf -- "$SO_SIGN_DIR"
+          fi

@@ -162,6 +162,26 @@ pub extern "system" fn JNI_OnLoad(vm: JavaVM, _reserved: *mut c_void) -> jint {
         );
     }
 
+    let v2_methods = [
+        NativeMethod {
+            name: "callApi".into(),
+            sig: "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;".into(),
+            fn_ptr: call_api as *mut c_void,
+        },
+        NativeMethod {
+            name: "getEndpointsJson".into(),
+            sig: "()Ljava/lang/String;".into(),
+            fn_ptr: get_endpoints_json as *mut c_void,
+        },
+    ];
+    if let Err(e) = env.register_native_methods(&clazz, &v2_methods) {
+        let _ = env.exception_clear();
+        info!(
+            "V2 endpoint native methods not registered (expected on legacy APK): {:?}",
+            e
+        );
+    }
+
     crate::diagnostics::install_android_bridge(&mut env, &clazz);
 
     JNI_VERSION_1_6
@@ -496,7 +516,7 @@ pub extern "system" fn download_update(
 pub extern "system" fn get_api_server_ip(mut env: JNIEnv, _class: JClass) -> jstring {
     let _diagnostic_generation = crate::diagnostics::GenerationScope::capture();
     crate::core::init_logger();
-    let ip = "118.25.8.226";
+    let ip = crate::endpoints::OPENAHU_SERVER_IP;
     env.new_string(ip)
         .expect("Couldn't create java string!")
         .into_raw()
@@ -904,6 +924,45 @@ pub extern "system" fn kv_clear_box(
         Err(e) => {
             error!("kvClearBox failed: {:?}", e);
             0
+        }
+    }
+}
+
+pub extern "system" fn get_endpoints_json(mut env: JNIEnv, _class: JClass) -> jstring {
+    let _diagnostic_generation = crate::diagnostics::GenerationScope::capture();
+    crate::core::init_logger();
+    env.new_string(crate::endpoints::endpoints_json())
+        .unwrap()
+        .into_raw()
+}
+
+pub extern "system" fn call_api(
+    mut env: JNIEnv,
+    _class: JClass,
+    endpoint: JString,
+    params_json: JString,
+) -> jstring {
+    let _diagnostic_generation = crate::diagnostics::GenerationScope::capture();
+    crate::core::init_logger();
+    let endpoint: String = match env.get_string(&endpoint) {
+        Ok(s) => s.into(),
+        Err(e) => {
+            let err = serde_json::json!({ "error": format!("Invalid endpoint: {:?}", e) });
+            return env.new_string(err.to_string()).unwrap().into_raw();
+        }
+    };
+    let params: String = match env.get_string(&params_json) {
+        Ok(s) => s.into(),
+        Err(_) => "{}".to_string(),
+    };
+    let result = crate::core::runtime().block_on(async {
+        crate::endpoints::dispatch_api(&crate::core::crawler().client, &endpoint, &params).await
+    });
+    match result {
+        Ok(resp) => env.new_string(resp).unwrap().into_raw(),
+        Err(e) => {
+            let err = serde_json::json!({ "error": e.to_string() });
+            env.new_string(err.to_string()).unwrap().into_raw()
         }
     }
 }

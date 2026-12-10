@@ -42,7 +42,6 @@ pub async fn download_and_verify_update_with_progress<F>(
 where
     F: FnMut(u64, i64) + Send,
 {
-    let server_ip = "118.25.8.226";
     info!(
         "Starting download_and_verify_update. url={}, save_path={}",
         url, save_path
@@ -53,28 +52,25 @@ where
         .host_str()
         .ok_or_else(|| anyhow::anyhow!("Download url has no host"))?
         .to_string();
-    let ip_url = url.replace(&original_host, server_ip);
 
-    // 1. Download file
-    info!("Downloading file from ip_url: {}", ip_url);
+    // 1. Download file over standard HTTPS TLS (supports both openahu.org and mirror hosts)
+    info!("Downloading file from url: {}", url);
     let client = reqwest::Client::builder()
         .user_agent("RustSdkHotUpdate/1.0 (Android)")
-        .danger_accept_invalid_hostnames(true)
-        // .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(600)) // 10 minutes for large files (APK)
         .build()
         .context("Failed to build reqwest client")?;
 
     let mut resp = client
-        .get(&ip_url)
+        .get(url)
         .header(USER_AGENT, "RustSdkHotUpdate/1.0 (Android)")
         .header(ACCEPT, "application/octet-stream")
         .header(CONNECTION, "close")
-        .header(HOST, original_host.clone()) // ✅ 关键：让 nginx 按 server_name 路由
+        .header(HOST, original_host)
         .send()
         .await
-        .with_context(|| format!("Failed to download file. ipUrl={}", ip_url))?
+        .with_context(|| format!("Failed to download file. url={}", url))?
         .error_for_status()
         .context("HTTP status is not success")?;
 
@@ -137,26 +133,27 @@ where
         ));
     }
 
-    // 3. Verify Signature
-    info!("Verifying Signature...");
-    // The Python server signs the SHA256 digest (raw bytes).
-    let digest_bytes = digest.as_slice();
+    // 5. Verify Ed25519 Signature when provided (APK keystore signature is additionally verified in Kotlin)
+    if !signature_base64.trim().is_empty() {
+        info!("Verifying Ed25519 Signature...");
+        let digest_bytes = digest.as_slice();
 
-    let signature_bytes = BASE64
-        .decode(signature_base64)
-        .context("Failed to decode base64 signature")?;
+        let signature_bytes = BASE64
+            .decode(signature_base64)
+            .context("Failed to decode base64 signature")?;
 
-    let signature = Signature::from_slice(&signature_bytes).context("Invalid signature format")?;
+        let signature = Signature::from_slice(&signature_bytes).context("Invalid signature format")?;
 
-    let verifying_key =
-        VerifyingKey::from_bytes(&PUBLIC_KEY_BYTES).context("Invalid public key")?;
+        let verifying_key =
+            VerifyingKey::from_bytes(&PUBLIC_KEY_BYTES).context("Invalid public key")?;
 
-    if let Err(e) = verifying_key.verify(digest_bytes, &signature) {
-        error!("Signature verification failed! Deleting invalid file.");
-        let _ = std::fs::remove_file(save_path);
-        return Err(anyhow::anyhow!("Signature verification failed: {:?}", e));
+        if let Err(e) = verifying_key.verify(digest_bytes, &signature) {
+            error!("Signature verification failed! Deleting invalid file.");
+            let _ = std::fs::remove_file(save_path);
+            return Err(anyhow::anyhow!("Signature verification failed: {:?}", e));
+        }
+        info!("Ed25519 Signature verified.");
     }
-    info!("Signature verified.");
     info!("File saved and verified successfully.");
 
     Ok(())
@@ -209,32 +206,21 @@ pub async fn check_apk_update(current_version_code: i64) -> Result<ApkUpdateInfo
         current_version_code
     );
     let original_url = "https://openahu.org/api/check_apk_update";
-    let server_ip = "118.25.8.226";
-    let original_host = reqwest::Url::parse(original_url)
-        .context("parse original apk update url failed")?
-        .host_str()
-        .unwrap_or("openahu.org")
-        .to_string();
-
-    let ip_url = original_url.replace(&original_host, server_ip);
-
     let client = reqwest::Client::builder()
         .user_agent("AHUTong/ApkUpdateCheck (Android)")
-        .danger_accept_invalid_hostnames(true)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(8))
         .build()
         .context("Failed to build reqwest client")?;
 
     let resp = client
-        .get(&ip_url)
+        .get(original_url)
         .header(USER_AGENT, "AHUTong/ApkUpdateCheck (Android)")
         .header(ACCEPT, "application/json")
         .header(CONNECTION, "close")
-        .header(HOST, original_host.clone())
         .send()
         .await
-        .with_context(|| format!("Failed to request apk update config, url={}", ip_url))?
+        .with_context(|| format!("Failed to request apk update config, url={}", original_url))?
         .error_for_status()
         .context("APK update config http status not success")?;
 

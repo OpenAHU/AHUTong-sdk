@@ -60,12 +60,17 @@ impl AHUClient {
     pub fn load_cookies_json(&self, json: &str) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Ok(mut tok) = self.ycard_token.try_write() {
+                *tok = None;
+            }
             let mut store = self.cookie_store.lock().unwrap();
             if let Ok(cookies) = serde_json::from_str::<Vec<serde_json::Value>>(json) {
                 log::info!(
                     "[RustSDKCookie] Loading flat cookie list, count: {}",
                     cookies.len()
                 );
+                // Replace existing store so stale cookies never accumulate alongside refreshed ones.
+                *store = reqwest_cookie_store::CookieStore::default();
                 for c in cookies {
                     let name = c["name"].as_str().unwrap_or_default();
                     let value = c["value"].as_str().unwrap_or_default();
@@ -73,9 +78,10 @@ impl AHUClient {
                     let path = c["path"].as_str().unwrap_or("/");
                     let secure = c["secure"].as_bool().unwrap_or(false);
                     let http_only = c["http_only"].as_bool().unwrap_or(false);
+                    let host_only = c["host_only"].as_bool().unwrap_or(false);
 
                     let mut cookie_str = format!("{}={}", name, value);
-                    if !domain.is_empty() {
+                    if !domain.is_empty() && !host_only {
                         cookie_str.push_str(&format!("; Domain={}", domain));
                     }
                     if !path.is_empty() {
@@ -145,6 +151,7 @@ impl AHUClient {
                     "path": cookie.path().unwrap_or("/"),
                     "secure": cookie.secure().unwrap_or(false),
                     "http_only": cookie.http_only().unwrap_or(false),
+                    "host_only": cookie.domain().is_none(),
                 }));
             }
             serde_json::to_string(&cookies).unwrap_or_else(|_| "[]".to_string())
@@ -174,11 +181,14 @@ impl AHUClient {
     }
 
     pub fn clear_cookies(&self) {
+        if let Ok(mut tok) = self.ycard_token.try_write() {
+            *tok = None;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let mut store = self.cookie_store.lock().unwrap();
             *store = reqwest_cookie_store::CookieStore::default();
-            log::info!("[RustSDKCookie] All cookies cleared.")
+            log::info!("[RustSDKCookie] All cookies and derived tokens cleared.")
         }
     }
 }

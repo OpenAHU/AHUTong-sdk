@@ -26,6 +26,7 @@ pub mod jni;
 
 pub mod core;
 pub mod diagnostics;
+pub mod endpoints;
 #[cfg(feature = "server")]
 pub mod server;
 
