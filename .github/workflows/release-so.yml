@@ -12,6 +12,11 @@ on:
         type: string
         required: false
         default: 'Rust SDK hot update'
+      dry_run:
+        description: '仅演练构建、签名与鉴权检查（不上传发布）'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -164,7 +169,28 @@ jobs:
           )
           PY
 
+      - name: 校验管理面板 CI API 鉴权（只读）
+        env:
+          DASHBOARD_CI_API_URL: ${{ secrets.DASHBOARD_CI_API_URL }}
+          DASHBOARD_CI_TOKEN: ${{ secrets.DASHBOARD_CI_TOKEN }}
+        run: |
+          BASE_URL="${DASHBOARD_CI_API_URL%/}"
+          curl -fsS --fail-with-body --max-time 30 \
+            -H "Authorization: Bearer ${DASHBOARD_CI_TOKEN}" \
+            "${BASE_URL}/status" -o out/ci-status.json
+          echo "CI API /status 鉴权通过"
+
+      - name: Dry-run 输出签名结果（跳过上传）
+        if: ${{ inputs.dry_run }}
+        run: |
+          echo "### Dry-run 成功（未上传）" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat out/so_meta.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat out/so_meta.json
+
       - name: 通过管理面板 CI API 上传并发布 SO
+        if: ${{ !inputs.dry_run }}
         env:
           SO_VERSION: ${{ inputs.so_version }}
           SO_NOTE: ${{ inputs.note }}
